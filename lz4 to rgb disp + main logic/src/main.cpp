@@ -18,6 +18,7 @@ pros::MotorGroup furry_1 ({11,12});
 pros::MotorGroup furry_2 ({-9,-10});
 pros::AIVision catgirl_datecter(2);
 pros::MotorGroup dr4b ({5,6});
+pros::MotorGroup aux_group ({14,-15});
 pros::adi::Pneumatics air ('a',false);
 pros::Motor spinerclaw (1);
 pros::Optical catgirl_opti(7);
@@ -123,6 +124,8 @@ void opcontrol() {
 	while (true) {
 		int dr4b_up = master.get_digital(pros::E_CONTROLLER_DIGITAL_L1);
 		int dr4b_down = master.get_digital(pros::E_CONTROLLER_DIGITAL_L2);
+		int aux_right = master.get_digital(pros::E_CONTROLLER_DIGITAL_RIGHT);
+		int aux_down = master.get_digital(pros::E_CONTROLLER_DIGITAL_DOWN);
 		int girlcat = master.get_analog(pros::E_CONTROLLER_ANALOG_RIGHT_X);
 		int spiner_cat = master.get_analog(pros::E_CONTROLLER_ANALOG_LEFT_Y) * 2;
 		int air_go = master.get_digital_new_press(pros::E_CONTROLLER_DIGITAL_R1);
@@ -131,6 +134,7 @@ void opcontrol() {
 		static bool claw_state = false;
         chassis.arcade(spiner_cat,girlcat);
 		dr4b.move_voltage((dr4b_up - dr4b_down) * 12000);
+		aux_group.move_voltage((aux_right - aux_down) * 12000);
 
 		if (air_go) {
 			air_state = !air_state;
