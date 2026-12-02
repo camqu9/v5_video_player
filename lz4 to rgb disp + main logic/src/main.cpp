@@ -13,28 +13,107 @@
 #include <cmath>
 #include "pros/adi.hpp"
 #include "pros/optical.hpp"
+#include <atomic>
+#include <cctype>
 #include <string>
+#include <vector>
 
 V5P furry;
 static pros::Task* video_task = nullptr;
+static std::atomic<bool> video_stop_requested{false};
+static std::atomic<bool> video_playlist_running{false};
+
+static bool has_video_ext(const std::string& name) {
+    if (name.size() < 4) return false;
+    std::string ext = name.substr(name.size() - 4);
+    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    return ext == ".v5p" || ext == ".v5y";
+}
+
+static std::vector<std::string> list_sd_root_files() {
+    std::vector<char> buf(4096, '\0');
+    if (pros::usd::list_files("/", buf.data(), static_cast<std::int32_t>(buf.size() - 1)) == PROS_ERR) {
+        return {};
+    }
+
+    std::vector<std::string> all_files;
+    std::vector<std::string> video_files;
+    std::size_t start = 0;
+    const std::string listing(buf.data());
+    while (start < listing.size()) {
+        std::size_t end = listing.find('\n', start);
+        if (end == std::string::npos) end = listing.size();
+        std::string name = listing.substr(start, end - start);
+        start = end + 1;
+
+        while (!name.empty() && (name.back() == '\r' || name.back() == ' ' || name.back() == '\t')) {
+            name.pop_back();
+        }
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == '/')) {
+            name.erase(name.begin());
+        }
+        if (name.empty() || name[0] == '.') continue;
+
+        std::string full_path = "/usd/" + name;
+        all_files.push_back(full_path);
+        if (has_video_ext(name)) {
+            video_files.push_back(full_path);
+        }
+    }
+
+    auto& result = !video_files.empty() ? video_files : all_files;
+    std::sort(result.begin(), result.end());
+    return result;
+}
 
 void stop_video() {
+    video_stop_requested.store(true);
     furry.stop();
     if (video_task) {
         delete video_task;
         video_task = nullptr;
     }
+    video_playlist_running.store(false);
 }
 
-void start_video(const char* path) {
-    if (!furry.is_playing()) {
+void start_video() {
+    if (!video_playlist_running.load()) {
         if (video_task) {
             delete video_task;
             video_task = nullptr;
         }
-        std::string p(path ? path : "");
-        video_task = new pros::Task([p] {
-            furry.video(p.c_str());
+        video_stop_requested.store(false);
+        video_playlist_running.store(true);
+        video_task = new pros::Task([] {
+            while (!pros::usd::is_installed() && !video_stop_requested.load()) {
+                pros::delay(100);
+            }
+            if (video_stop_requested.load()) {
+                video_playlist_running.store(false);
+                return;
+            }
+
+            std::vector<std::string> files = list_sd_root_files();
+            if (files.empty()) {
+                pros::screen::set_pen(pros::Color::red);
+                pros::screen::print(pros::E_TEXT_MEDIUM, 1, "V5P: No files found on SD root");
+                video_playlist_running.store(false);
+                return;
+            }
+
+            while (!video_stop_requested.load()) {
+                bool played_any = false;
+                for (const auto& file : files) {
+                    if (video_stop_requested.load()) break;
+                    if (furry.video(file.c_str(), false)) {
+                        played_any = true;
+                    }
+                }
+                if (!played_any) {
+                    pros::delay(100);
+                }
+            }
+            video_playlist_running.store(false);
         });
     }
 }
@@ -71,7 +150,7 @@ void on_center_button() {
  * to keep execution time for this mode under a few seconds.
  */
 void initialize() {
-	start_video("/usd/drhouse.v5p");
+	start_video();
 }
 void disabled() {}
 
@@ -85,7 +164,7 @@ void disabled() {}
  * starts.
  */
 void competition_initialize() {
-	start_video("/usd/drhouse.v5p");
+	start_video();
 }
 /**
  * Runs the user autonomous code. This function will be started in its own task
