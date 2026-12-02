@@ -10,6 +10,7 @@
 #include "pros/ai_vision.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include "pros/adi.hpp"
 #include "pros/optical.hpp"
 V5P furry;
@@ -18,7 +19,7 @@ pros::MotorGroup furry_1 ({11,12});
 pros::MotorGroup furry_2 ({-9,-10});
 pros::AIVision catgirl_datecter(2);
 pros::MotorGroup dr4b ({5,6});
-pros::MotorGroup aux_group ({14,-15});
+pros::MotorGroup aux_group ({14,-15}, pros::v5::MotorGears::green, pros::v5::MotorUnits::rotations);
 pros::adi::Pneumatics air ('a',false);
 pros::Motor spinerclaw (1);
 pros::Optical catgirl_opti(7);
@@ -78,33 +79,32 @@ pros::Task funnythingvideo([]{
  * from where it left off.
  */
 void autonomous() {
-double hue = catgirl_opti.get_hue(); 
-bool reh = (hue < 30 || hue > 330);
-bool bluh = (hue > 180 && hue < 260); 
-	catgirl_datecter.enable_detection_types(pros::AivisionModeType::tags);
+	catgirl_opti.set_led_pwm(100);
+	aux_group.set_encoder_units_all(pros::MotorUnits::rotations);
+	aux_group.set_brake_mode_all(pros::MotorBrake::hold);
+	bool prev_detected = false;
+
 	while (true) {
-	
-	bool meow = false;
- for (auto &girlcat : catgirl_datecter.get_all_objects()){
-	if (!pros::AIVision::is_type(girlcat, pros::AivisionDetectType::tag)) continue;
-	
-	auto &t = girlcat.object.tag;
-int girlcat_x = (t.x0 + t.x1 + t.x2 + t.x3) / 4;
-int go_towards_gay_furrys = (girlcat_x - 160) / 2;
-furry_1.move(std::clamp(60 - go_towards_gay_furrys, -127, 127));
-furry_2.move(std::clamp(60 - go_towards_gay_furrys, -127, 127));
-meow = true;
-break; 
+		double hue = catgirl_opti.get_hue();
+		bool reh = (hue < 30 || hue > 330);
+		bool bluh = (hue > 180 && hue < 260);
 
- }
- if (!meow)
-{
-	furry_1.move(0);
-	furry_2.move(0);
+		if ((reh || bluh) && !prev_detected) {
+			double spins = reh ? 1.0 : 2.0;
+			double target = aux_group.get_position() + spins;
+			aux_group.move_relative(spins, 200);
+			uint32_t start = pros::millis();
+			while (std::abs(aux_group.get_position() - target) > 0.05 && pros::millis() - start < 3000) {
+				pros::delay(20);
+			}
+			prev_detected = true;
+		} else if (!reh && !bluh) {
+			prev_detected = false;
+		}
 
-} pros::delay(20);}
+		pros::delay(20);
+	}
 }
-;
 /**
  * Runs the operator control code. This function will be started in its own task
  * with the default priority and stack size whenever the robot is enabled via
