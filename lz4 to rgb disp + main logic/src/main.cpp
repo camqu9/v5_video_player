@@ -13,7 +13,31 @@
 #include <cmath>
 #include "pros/adi.hpp"
 #include "pros/optical.hpp"
+#include <string>
+
 V5P furry;
+static pros::Task* video_task = nullptr;
+
+void stop_video() {
+    furry.stop();
+    if (video_task) {
+        delete video_task;
+        video_task = nullptr;
+    }
+}
+
+void start_video(const char* path) {
+    if (!furry.is_playing()) {
+        if (video_task) {
+            delete video_task;
+            video_task = nullptr;
+        }
+        std::string p(path ? path : "");
+        video_task = new pros::Task([p] {
+            furry.video(p.c_str());
+        });
+    }
+}
 pros::Controller master (pros::E_CONTROLLER_MASTER);
 pros::MotorGroup furry_1 ({11,12});
 pros::MotorGroup furry_2 ({-9,-10});
@@ -47,9 +71,7 @@ void on_center_button() {
  * to keep execution time for this mode under a few seconds.
  */
 void initialize() {
-pros::Task funnythingvideo([]{
-  furry.video("/usd/drhouse.v5p");
-});
+	start_video("/usd/drhouse.v5p");
 }
 void disabled() {}
 
@@ -63,9 +85,7 @@ void disabled() {}
  * starts.
  */
 void competition_initialize() {
-pros::Task funnythingvideo([]{
-  furry.video("/usd/drhouse.v5p");
-});
+	start_video("/usd/drhouse.v5p");
 }
 /**
  * Runs the user autonomous code. This function will be started in its own task
@@ -79,6 +99,7 @@ pros::Task funnythingvideo([]{
  * from where it left off.
  */
 void autonomous() {
+	stop_video();
 	catgirl_opti.set_led_pwm(100);
 	aux_group.set_encoder_units_all(pros::MotorUnits::rotations);
 	aux_group.set_brake_mode_all(pros::MotorBrake::hold);
