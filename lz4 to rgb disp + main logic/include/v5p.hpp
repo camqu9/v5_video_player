@@ -116,8 +116,8 @@ public:
             return false;
         }
 
-        // 3. Configure 128KB I/O read-ahead buffer to hide SD card cluster latency spikes
-        std::vector<char> io_buffer(128 * 1024);
+        // 3. Configure 32KB I/O buffer (matches FAT32 cluster size without VEXos IPC stalls)
+        std::vector<char> io_buffer(32 * 1024);
         std::setvbuf(f, io_buffer.data(), _IOFBF, io_buffer.size());
 
         // 4. Read 16-byte header
@@ -410,9 +410,13 @@ public:
             nf += pd;
 
             const int32_t now = (int32_t)pros::millis();
-            const int32_t wt = (int32_t)(nf - now);
+            int32_t wt = (int32_t)(nf - now);
             if (wt > 0) {
-                pros::delay((uint32_t)wt);
+                while (wt > 0 && !st_.load(std::memory_order_relaxed)) {
+                    const uint32_t step = (wt > 10) ? 10u : (uint32_t)wt;
+                    pros::delay(step);
+                    wt -= (int32_t)step;
+                }
             } else {
                 if (wt < -(int32_t)(pd * 2)) {
                     nf = pros::millis();

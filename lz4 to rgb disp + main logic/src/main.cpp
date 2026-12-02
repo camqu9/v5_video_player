@@ -32,8 +32,13 @@ static bool has_video_ext(const std::string& name) {
 
 static std::vector<std::string> list_sd_root_files() {
     std::vector<char> buf(4096, '\0');
-    if (pros::usd::list_files("/", buf.data(), static_cast<std::int32_t>(buf.size() - 1)) == PROS_ERR) {
-        return {};
+    std::int32_t rc = pros::usd::list_files("/", buf.data(), static_cast<std::int32_t>(buf.size() - 1));
+    if (rc == PROS_ERR || rc <= 0 || buf[0] == '\0') {
+        std::fill(buf.begin(), buf.end(), '\0');
+        rc = pros::usd::list_files("", buf.data(), static_cast<std::int32_t>(buf.size() - 1));
+        if (rc == PROS_ERR || rc <= 0 || buf[0] == '\0') {
+            return {};
+        }
     }
 
     std::vector<std::string> all_files;
@@ -49,7 +54,7 @@ static std::vector<std::string> list_sd_root_files() {
         while (!name.empty() && (name.back() == '\r' || name.back() == ' ' || name.back() == '\t')) {
             name.pop_back();
         }
-        while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == '/')) {
+        while (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.front() == '/' || name.front() == '\\')) {
             name.erase(name.begin());
         }
         if (name.empty() || name[0] == '.') continue;
@@ -69,35 +74,46 @@ static std::vector<std::string> list_sd_root_files() {
 void stop_video() {
     video_stop_requested.store(true);
     furry.stop();
+    uint32_t wait_start = pros::millis();
+    while (video_playlist_running.load() && (pros::millis() - wait_start < 1000)) {
+        pros::delay(5);
+    }
     if (video_task) {
         delete video_task;
         video_task = nullptr;
     }
-    video_playlist_running.store(false);
 }
 
 void start_video() {
-    if (!video_playlist_running.load()) {
+    bool expected = false;
+    if (video_playlist_running.compare_exchange_strong(expected, true)) {
         if (video_task) {
             delete video_task;
             video_task = nullptr;
         }
         video_stop_requested.store(false);
-        video_playlist_running.store(true);
         video_task = new pros::Task([] {
+            struct RunGuard {
+                std::atomic<bool>& flag;
+                ~RunGuard() { flag.store(false); }
+            } guard{video_playlist_running};
+
             while (!pros::usd::is_installed() && !video_stop_requested.load()) {
                 pros::delay(100);
             }
-            if (video_stop_requested.load()) {
-                video_playlist_running.store(false);
-                return;
-            }
+            if (video_stop_requested.load()) return;
 
-            std::vector<std::string> files = list_sd_root_files();
+            std::vector<std::string> files;
+            for (int attempt = 0; attempt < 15 && !video_stop_requested.load(); ++attempt) {
+                files = list_sd_root_files();
+                if (!files.empty()) break;
+                pros::delay(100);
+            }
+            if (video_stop_requested.load()) return;
+
             if (files.empty()) {
                 pros::screen::set_pen(pros::Color::red);
                 pros::screen::print(pros::E_TEXT_MEDIUM, 1, "V5P: No files found on SD root");
-                video_playlist_running.store(false);
                 return;
             }
 
@@ -113,8 +129,7 @@ void start_video() {
                     pros::delay(100);
                 }
             }
-            video_playlist_running.store(false);
-        });
+        }, TASK_PRIORITY_DEFAULT - 1, TASK_STACK_DEPTH_DEFAULT * 2, "v5p_playlist");
     }
 }
 pros::Controller master (pros::E_CONTROLLER_MASTER);
@@ -179,22 +194,38 @@ void competition_initialize() {
  */
 void autonomous() {
 	stop_video();
+	catgirl_opti.set_integration_time(20);
 	catgirl_opti.set_led_pwm(100);
+	aux_group.set_gearing_all(pros::MotorGears::green);
 	aux_group.set_encoder_units_all(pros::MotorUnits::rotations);
 	aux_group.set_brake_mode_all(pros::MotorBrake::hold);
+	pros::delay(50);
+
 	bool prev_detected = false;
 
 	while (true) {
 		double hue = catgirl_opti.get_hue();
-		bool reh = (hue < 30 || hue > 330);
-		bool bluh = (hue > 180 && hue < 260);
+		double sat = catgirl_opti.get_saturation();
+		std::int32_t prox = catgirl_opti.get_proximity();
+
+		bool valid_color = std::isfinite(hue) && hue >= 0.0 && hue <= 360.0 &&
+		                   (!std::isfinite(sat) || sat >= 0.25) &&
+		                   (prox == PROS_ERR || prox >= 30);
+
+		bool reh = valid_color && (hue < 30.0 || hue > 330.0);
+		bool bluh = valid_color && (hue > 180.0 && hue < 260.0);
 
 		if ((reh || bluh) && !prev_detected) {
 			double spins = reh ? 1.0 : 2.0;
-			double target = aux_group.get_position() + spins;
-			aux_group.move_relative(spins, 200);
+			aux_group.tare_position_all();
+			pros::delay(10);
+			aux_group.move_absolute(spins, 200);
 			uint32_t start = pros::millis();
-			while (std::abs(aux_group.get_position() - target) > 0.05 && pros::millis() - start < 3000) {
+			while (pros::millis() - start < 3000) {
+				double pos = aux_group.get_position();
+				if (std::isfinite(pos) && std::abs(pos - spins) <= 0.05) {
+					break;
+				}
 				pros::delay(20);
 			}
 			prev_detected = true;
@@ -219,6 +250,7 @@ void autonomous() {
  * task, not resume it from where it left off.
  */
 void opcontrol() {
+	start_video();
 	dr4b.set_brake_mode(pros::MotorBrake::hold);
 	catgirl_datecter.reset();
 	while (true) {
