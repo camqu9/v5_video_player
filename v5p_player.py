@@ -147,8 +147,6 @@ def _undo_up_filter_inplace(arr_1d, shapes):
         n = rows * cols
         pl = arr_1d[off : off + n].reshape(rows, cols)
         if rows > 1:
-            np.cumsum(pl, axis=0, dtype=np.uint32, out=None)
-            # Vectorized vertical prefix sum mod 256 via cumsum along axis=0
             pl[:] = (np.cumsum(pl.astype(np.uint32), axis=0) & 0xFF).astype(np.uint8)
         off += n
 
@@ -194,6 +192,7 @@ def read_frames(f, width, height, compressed=True, fmt="yuv", version=1, frame_c
     else:
         shapes = _plane_shapes(fmt, width, height)
         state = np.zeros(frame_size, dtype=np.uint8)
+        cached_bytes = None
         decoded = 0
         while True:
             if frame_count > 0 and decoded >= frame_count:
@@ -208,11 +207,14 @@ def read_frames(f, width, height, compressed=True, fmt="yuv", version=1, frame_c
             if ftype == V5P2_REPEAT:
                 if ps != 0:
                     raise ValueError(f"Non-zero payload size on V5P2_REPEAT: {ps}")
+                if cached_bytes is None:
+                    cached_bytes = state.tobytes()
             elif ftype == V5P2_RAW_UNCOMP:
                 raw = f.read(ps)
                 if ps != frame_size or len(raw) != frame_size:
                     raise ValueError("Bad V5P2_RAW_UNCOMP payload")
                 state = np.frombuffer(raw, dtype=np.uint8).copy()
+                cached_bytes = raw
             elif ftype in (V5P2_INTRA_RAW, V5P2_INTRA_UP):
                 comp = f.read(ps)
                 if len(comp) != ps:
@@ -221,6 +223,9 @@ def read_frames(f, width, height, compressed=True, fmt="yuv", version=1, frame_c
                 state = np.frombuffer(raw, dtype=np.uint8).copy()
                 if ftype == V5P2_INTRA_UP:
                     _undo_up_filter_inplace(state, shapes)
+                    cached_bytes = state.tobytes()
+                else:
+                    cached_bytes = raw
             elif ftype in (V5P2_DELTA_RAW, V5P2_DELTA_UP):
                 comp = f.read(ps)
                 if len(comp) != ps:
@@ -230,11 +235,12 @@ def read_frames(f, width, height, compressed=True, fmt="yuv", version=1, frame_c
                 if ftype == V5P2_DELTA_UP:
                     _undo_up_filter_inplace(delta, shapes)
                 np.add(state, delta, out=state, casting="unsafe")
+                cached_bytes = state.tobytes()
             else:
                 raise ValueError(f"Unknown V5P2 frame type: {ftype}")
 
             decoded += 1
-            yield state.tobytes()
+            yield cached_bytes
 
 
 def i420_to_rgb_bt709(raw, width, height):
@@ -355,14 +361,20 @@ def main():
 
         paused = False
         show_hud = True
+        live_fps = float(fps)
 
         def render_display(bgr_img, frame_num):
             if not show_hud:
                 cv2.imshow("V5P Player", bgr_img)
                 return
             disp = bgr_img.copy()
-            state_str = "PAUSED" if paused else "PLAYING"
-            hud_text = f"[{hdr['magic']}] Frame {frame_num}/{hdr['frame_count']} | {fps} FPS | {state_str}"
+            state_str = "PAUSED" if paused else f"{live_fps:4.1f} FPS"
+            cur_sec = frame_num / fps
+            tot_sec = hdr["frame_count"] / fps if hdr["frame_count"] else 0.0
+            hud_text = (
+                f"[{hdr['magic']}] {int(cur_sec)//60:02d}:{int(cur_sec)%60:02d}/"
+                f"{int(tot_sec)//60:02d}:{int(tot_sec)%60:02d} | {state_str}"
+            )
             cv2.putText(disp, hud_text, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 0, 0), 2)
             cv2.putText(disp, hud_text, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 255, 255), 1)
             cv2.imshow("V5P Player", disp)
@@ -372,8 +384,12 @@ def main():
 
         while keep_playing:
             f.seek(HEADER_SIZE)
-            next_frame_time = time.time() + frame_duration
+            play_epoch = time.perf_counter()
+            fps_win_t0 = play_epoch
+            fps_win_frames = 0
             rewind = False
+            prev_raw = None
+            prev_bgr = None
 
             for i, raw in enumerate(
                 read_frames(
@@ -385,8 +401,21 @@ def main():
                 if end_idx is not None and i > end_idx:
                     break
 
-                rgb = frame_to_rgb(raw, fmt, w, h)
-                bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                target_time = play_epoch + (i - start_idx + 1) * frame_duration
+
+                # Drop display work if GUI/Wayland fell behind by >1 frame (unless exporting or paused)
+                if args.play and writer is None and not paused and args.frame is None:
+                    if time.perf_counter() > target_time + frame_duration:
+                        total_decoded += 1
+                        continue
+
+                if raw is prev_raw and prev_bgr is not None:
+                    bgr = prev_bgr
+                else:
+                    rgb = frame_to_rgb(raw, fmt, w, h)
+                    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                    prev_raw = raw
+                    prev_bgr = bgr
 
                 if args.frame is not None:
                     if args.out:
@@ -401,12 +430,17 @@ def main():
                     break
 
                 if args.play:
+                    fps_win_frames += 1
+                    now_check = time.perf_counter()
+                    if now_check - fps_win_t0 >= 0.5:
+                        live_fps = fps_win_frames / (now_check - fps_win_t0)
+                        fps_win_t0 = now_check
+                        fps_win_frames = 0
+
                     render_display(bgr, i)
                     while True:
-                        now = time.time()
-                        sleep_time = next_frame_time - now
-                        delay_ms = max(1, int(sleep_time * 1000)) if (sleep_time > 0 and not paused) else 25
-                        key = cv2.waitKey(delay_ms) & 0xFF
+                        # Pump GUI events with 1ms wait (avoids Qt/Wayland VSync + QTimer double-sleep)
+                        key = cv2.waitKey(25 if paused else 1) & 0xFF
 
                         if key == ord("q") or key == 27:
                             keep_playing = False
@@ -415,7 +449,10 @@ def main():
                             paused = not paused
                             render_display(bgr, i)
                             if not paused:
-                                next_frame_time = time.time() + frame_duration
+                                play_epoch = time.perf_counter() - (i - start_idx + 1) * frame_duration
+                                target_time = play_epoch + (i - start_idx + 1) * frame_duration
+                                fps_win_t0 = time.perf_counter()
+                                fps_win_frames = 0
                         elif key == ord("h"):
                             show_hud = not show_hud
                             render_display(bgr, i)
@@ -425,10 +462,9 @@ def main():
                             break
 
                         if not paused:
-                            if now > next_frame_time + frame_duration * 2:
-                                next_frame_time = now + frame_duration
-                            else:
-                                next_frame_time += frame_duration
+                            rem = target_time - time.perf_counter()
+                            if rem > 0.0005:
+                                time.sleep(rem)
                             break
 
                     if not keep_playing or rewind:
