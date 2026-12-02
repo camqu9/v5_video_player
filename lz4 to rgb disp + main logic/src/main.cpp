@@ -24,21 +24,29 @@ static std::atomic<bool> video_stop_requested{false};
 static std::atomic<bool> video_playlist_running{false};
 
 static bool has_video_ext(const std::string& name) {
-    if (name.size() < 4) return false;
-    std::string ext = name.substr(name.size() - 4);
-    for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-    return ext == ".v5p" || ext == ".v5y";
+    auto ends_with_ci = [&](const char* suffix, std::size_t slen) {
+        if (name.size() < slen) return false;
+        std::string ext = name.substr(name.size() - slen);
+        for (char& ch : ext) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return ext == suffix;
+    };
+    return ends_with_ci(".v5p", 4) || ends_with_ci(".v5y", 4) || ends_with_ci(".v5p2", 5);
 }
 
 static std::vector<std::string> list_sd_root_files() {
     std::vector<char> buf(4096, '\0');
-    std::int32_t rc = pros::usd::list_files("/", buf.data(), static_cast<std::int32_t>(buf.size() - 1));
-    if (rc == PROS_ERR || rc <= 0 || buf[0] == '\0') {
+    const char* root_candidates[] = {"/", "", "\\"};
+    bool listed = false;
+    for (const char* root : root_candidates) {
         std::fill(buf.begin(), buf.end(), '\0');
-        rc = pros::usd::list_files("", buf.data(), static_cast<std::int32_t>(buf.size() - 1));
-        if (rc == PROS_ERR || rc <= 0 || buf[0] == '\0') {
-            return {};
+        std::int32_t rc = pros::usd::list_files(root, buf.data(), static_cast<std::int32_t>(buf.size() - 1));
+        if (rc != PROS_ERR && rc > 0 && buf[0] != '\0') {
+            listed = true;
+            break;
         }
+    }
+    if (!listed) {
+        return {};
     }
 
     std::vector<std::string> all_files;
@@ -206,11 +214,9 @@ void autonomous() {
 	while (true) {
 		double hue = catgirl_opti.get_hue();
 		double sat = catgirl_opti.get_saturation();
-		std::int32_t prox = catgirl_opti.get_proximity();
 
 		bool valid_color = std::isfinite(hue) && hue >= 0.0 && hue <= 360.0 &&
-		                   (!std::isfinite(sat) || sat >= 0.25) &&
-		                   (prox == PROS_ERR || prox >= 30);
+		                   (!std::isfinite(sat) || sat >= 0.20);
 
 		bool reh = valid_color && (hue < 30.0 || hue > 330.0);
 		bool bluh = valid_color && (hue > 180.0 && hue < 260.0);
